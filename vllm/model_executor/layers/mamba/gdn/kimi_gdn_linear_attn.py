@@ -21,6 +21,7 @@ from vllm.third_party.flash_linear_attention.ops.kda import (
     fused_kda_gate,
     fused_recurrent_kda,
 )
+from vllm.third_party.flash_linear_attention.ops.kda import fused_recurrent_kda_fwd
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -291,7 +292,23 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         non_spec_state_indices_tensor = (
             attn_metadata_narrowed.non_spec_state_indices_tensor
         )  # noqa: E501
+        spec_query_start_loc = attn_metadata_narrowed.spec_query_start_loc
+        spec_state_indices_tensor = attn_metadata_narrowed.spec_state_indices_tensor
+        spec_sequence_masks = attn_metadata_narrowed.spec_sequence_masks
+        num_accepted_tokens = attn_metadata_narrowed.num_accepted_tokens
         num_actual_tokens = attn_metadata_narrowed.num_actual_tokens
+        # kls: an "all-spec" batch is one where every sequence in the batch is
+        # being speculatively decoded (no prefills, no non-spec decodes). In
+        # this regime the metadata builder leaves non_spec_state_indices_tensor
+        # as None, so the original code path asserts unconditionally. We detect
+        # the case and route to a dedicated spec branch added below.
+        is_all_spec_batch = (
+            attn_metadata_narrowed.num_prefills == 0
+            and attn_metadata_narrowed.num_decodes == 0
+            and attn_metadata_narrowed.num_spec_decodes > 0
+            and spec_sequence_masks is not None
+            and spec_state_indices_tensor is not None
+        )
         constant_caches = self.kv_cache
 
         q_proj_states = q_proj_states[:num_actual_tokens]
@@ -355,37 +372,84 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 metadata=attn_metadata_narrowed,
             ).transpose(0, 1)
         else:
-            assert non_spec_state_indices_tensor is not None
-            decode_conv_indices = non_spec_state_indices_tensor[
-                : attn_metadata_narrowed.num_actual_tokens
-            ]
-            q = causal_conv1d_update(
-                q_proj_states,
-                conv_state_q,
-                q_conv_weights,
-                self.q_conv1d.bias,
-                activation="silu",
-                conv_state_indices=decode_conv_indices,
-                validate_data=True,
-            )
-            k = causal_conv1d_update(
-                k_proj_states,
-                conv_state_k,
-                k_conv_weights,
-                self.k_conv1d.bias,
-                activation="silu",
-                conv_state_indices=decode_conv_indices,
-                validate_data=True,
-            )
-            v = causal_conv1d_update(
-                v_proj_states,
-                conv_state_v,
-                v_conv_weights,
-                self.v_conv1d.bias,
-                activation="silu",
-                conv_state_indices=decode_conv_indices,
-                validate_data=True,
-            )
+            if is_all_spec_batch:
+                # kls: all-spec batch — every token in this forward belongs to
+                # speculated paths. We use spec_state_indices_tensor[:N, 0] as
+                # the conv-state pointer (one slot per spec-decode sequence,
+                # matching the Qwen GDN pattern) and pass the per-seq
+                # num_accepted_tokens so the kernel writes the conv state at
+                # the committed position only.
+                spec_conv_indices = spec_state_indices_tensor[:, 0][
+                    : attn_metadata_narrowed.num_spec_decodes
+                ]
+                q = causal_conv1d_update(
+                    q_proj_states,
+                    conv_state_q,
+                    q_conv_weights,
+                    self.q_conv1d.bias,
+                    activation="silu",
+                    conv_state_indices=spec_conv_indices,
+                    num_accepted_tokens=num_accepted_tokens,
+                    query_start_loc=spec_query_start_loc,
+                    max_query_len=spec_state_indices_tensor.size(-1),
+                    validate_data=False,
+                )
+                k = causal_conv1d_update(
+                    k_proj_states,
+                    conv_state_k,
+                    k_conv_weights,
+                    self.k_conv1d.bias,
+                    activation="silu",
+                    conv_state_indices=spec_conv_indices,
+                    num_accepted_tokens=num_accepted_tokens,
+                    query_start_loc=spec_query_start_loc,
+                    max_query_len=spec_state_indices_tensor.size(-1),
+                    validate_data=False,
+                )
+                v = causal_conv1d_update(
+                    v_proj_states,
+                    conv_state_v,
+                    v_conv_weights,
+                    self.v_conv1d.bias,
+                    activation="silu",
+                    conv_state_indices=spec_conv_indices,
+                    num_accepted_tokens=num_accepted_tokens,
+                    query_start_loc=spec_query_start_loc,
+                    max_query_len=spec_state_indices_tensor.size(-1),
+                    validate_data=False,
+                )
+            else:
+                assert non_spec_state_indices_tensor is not None
+                decode_conv_indices = non_spec_state_indices_tensor[
+                    : attn_metadata_narrowed.num_actual_tokens
+                ]
+                q = causal_conv1d_update(
+                    q_proj_states,
+                    conv_state_q,
+                    q_conv_weights,
+                    self.q_conv1d.bias,
+                    activation="silu",
+                    conv_state_indices=decode_conv_indices,
+                    validate_data=True,
+                )
+                k = causal_conv1d_update(
+                    k_proj_states,
+                    conv_state_k,
+                    k_conv_weights,
+                    self.k_conv1d.bias,
+                    activation="silu",
+                    conv_state_indices=decode_conv_indices,
+                    validate_data=True,
+                )
+                v = causal_conv1d_update(
+                    v_proj_states,
+                    conv_state_v,
+                    v_conv_weights,
+                    self.v_conv1d.bias,
+                    activation="silu",
+                    conv_state_indices=decode_conv_indices,
+                    validate_data=True,
+                )
 
         q, k, v = map(
             lambda x: rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim), (q, k, v)
@@ -416,29 +480,55 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Init cache
             recurrent_state[non_spec_state_indices_tensor] = last_recurrent_state
         else:
-            assert non_spec_query_start_loc is not None
+            assert non_spec_query_start_loc is not None or is_all_spec_batch, (
+                "non-spec decode requires non_spec_query_start_loc; "
+                "all-spec batches require the spec branch to be active"
+            )
             g1 = fused_kda_gate(
                 rearrange(g1, "1 n h d -> n (h d)"),
                 self.A_log,
                 self.head_dim,
                 g_bias=self.dt_bias,
             ).unsqueeze(0)
-            (
-                core_attn_out_non_spec,
-                last_recurrent_state,
-            ) = fused_recurrent_kda(
-                q=q,
-                k=k,
-                v=v,
-                g=g1,
-                beta=beta,
-                initial_state=recurrent_state,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=non_spec_query_start_loc[
-                    : attn_metadata_narrowed.num_decodes + 1
-                ],
-                ssm_state_indices=non_spec_state_indices_tensor,
-            )
+            if is_all_spec_batch:
+                # kls: route through the fused kernel directly with the spec
+                # calling convention — 2-D ssm_state_indices (one candidate
+                # slot row per sequence) + num_accepted_tokens for committed
+                # writeback. Output shape: (1, T, H, K). Mirrors
+                # qwen_gdn_linear_attn.py's fused_sigmoid_gating_delta_rule_update call.
+                core_attn_out_non_spec, last_recurrent_state = fused_recurrent_kda_fwd(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g1,
+                    beta=beta,
+                    scale=k.shape[-1] ** -0.5,
+                    initial_state=recurrent_state,
+                    inplace_final_state=True,
+                    cu_seqlens=spec_query_start_loc[
+                        : attn_metadata_narrowed.num_spec_decodes + 1
+                    ],
+                    ssm_state_indices=spec_state_indices_tensor,
+                    num_accepted_tokens=num_accepted_tokens,
+                    use_qk_l2norm_in_kernel=True,
+                )
+            else:
+                (
+                    core_attn_out_non_spec,
+                    last_recurrent_state,
+                ) = fused_recurrent_kda(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g1,
+                    beta=beta,
+                    initial_state=recurrent_state,
+                    use_qk_l2norm_in_kernel=True,
+                    cu_seqlens=non_spec_query_start_loc[
+                        : attn_metadata_narrowed.num_decodes + 1
+                    ],
+                    ssm_state_indices=non_spec_state_indices_tensor,
+                )
         core_attn_out[0, :num_actual_tokens] = core_attn_out_non_spec[
             0, :num_actual_tokens
         ]
